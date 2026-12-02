@@ -1,4 +1,3 @@
-
 from drafter import *
 from dataclasses import dataclass, field
 
@@ -12,6 +11,16 @@ set_site_information(
 )
 hide_debug_information()
 set_website_framed(False)
+
+set_website_style("sakura")
+# =====================================
+# SETTINGS
+# =====================================
+
+TOP_N = 10                 # Results shown before "Show All"
+PERCENT_TOLERANCE = 0.20   # Density and cost tolerance
+HEAT_TOLERANCE = 0.20      # Heat tolerance (fraction of target)
+HEAT_MIN_TOLERANCE = 20    # Heat tolerance never goes below this (C)
 
 
 # =====================================
@@ -145,6 +154,7 @@ class State:
         scores (dict[str, int]): Match score for each material.
         selected_material_1 (str): First material chosen by the user.
         selected_material_2 (str): Second material chosen by the user.
+        show_all (bool): True if the results page shows every material.
     """
     density: float = 2.7
     heat_resistance: float = 175.0
@@ -156,10 +166,28 @@ class State:
     selected_material_1: str = ""
     selected_material_2: str = ""
 
+    show_all: bool = False
+
 
 # =====================================
 # MATCHING FUNCTIONS
 # =====================================
+
+def heat_tolerance(state):
+    """
+    Calculate the allowed heat resistance difference in Celsius.
+
+    The tolerance is 20 percent of the target, but never
+    less than 20 degrees Celsius.
+
+    Args:
+        state (State): The user's current preferences.
+
+    Returns:
+        float: The allowed difference in Celsius.
+    """
+    return max(HEAT_MIN_TOLERANCE, state.heat_resistance * HEAT_TOLERANCE)
+
 
 def check_density(material, state):
     """
@@ -176,7 +204,7 @@ def check_density(material, state):
         bool: True if density is within range, otherwise False.
     """
     difference = abs(material["density"] - state.density)
-    tolerance = state.density * 0.20
+    tolerance = state.density * PERCENT_TOLERANCE
 
     return difference <= tolerance
 
@@ -186,7 +214,7 @@ def check_heat(material, state):
     Check whether a material's heat resistance matches the target.
 
     The material passes if its heat resistance is within
-    20 degrees Celsius of the user's desired value.
+    the heat tolerance of the user's desired value.
 
     Args:
         material (dict): Dictionary containing material properties.
@@ -199,7 +227,7 @@ def check_heat(material, state):
         material["heat_resistance"] - state.heat_resistance
     )
 
-    return difference <= 20
+    return difference <= heat_tolerance(state)
 
 
 def check_cost(material, state):
@@ -219,7 +247,7 @@ def check_cost(material, state):
     difference = abs(
         material["cost_per_pound"] - state.cost_per_pound
     )
-    tolerance = state.cost_per_pound * 0.20
+    tolerance = state.cost_per_pound * PERCENT_TOLERANCE
 
     return difference <= tolerance
 
@@ -252,13 +280,53 @@ def calculate_score(material, state):
     return score
 
 
+def percent_off(actual, target):
+    """
+    Calculate how far a value is from the target, as a percent.
+
+    Args:
+        actual (float): The material's value.
+        target (float): The user's desired value.
+
+    Returns:
+        float: Positive if above the target, negative if below.
+    """
+    return (actual - target) / target * 100
+
+
+def closeness(material, state):
+    """
+    Measure the overall distance between a material and the target.
+
+    Adds up how far each property is from the target as a
+    fraction of the target. Smaller numbers are closer.
+    Used to rank materials that have the same score.
+
+    Args:
+        material (dict): Material properties to evaluate.
+        state (State): The user's desired material properties.
+
+    Returns:
+        float: Total relative distance (0 is a perfect match).
+    """
+    total = 0
+    total += abs(percent_off(material["density"], state.density))
+    total += abs(percent_off(material["heat_resistance"],
+                             state.heat_resistance))
+    total += abs(percent_off(material["cost_per_pound"],
+                             state.cost_per_pound))
+
+    return total
+
+
 def find_matches(state):
     """
     Evaluate and rank all materials in the database.
 
     Calculates a score for every material and sorts the
     results from highest to lowest score. Materials with
-    equal scores are sorted alphabetically.
+    equal scores are ranked by how close they are overall,
+    then alphabetically.
 
     Updates the matching_materials and scores attributes
     in the user's State.
@@ -273,16 +341,16 @@ def find_matches(state):
 
     for name, material in materials.items():
         score = calculate_score(material, state)
-        results.append((name, score))
+        distance = closeness(material, state)
+        results.append((name, score, distance))
 
-    # Rank by score, highest first.
-    # Alphabetical order breaks ties.
-    results.sort(key=lambda item: (-item[1], item[0]))
+    # Rank by score (highest first), then closeness, then name.
+    results.sort(key=lambda item: (-item[1], item[2], item[0]))
 
     state.matching_materials = []
     state.scores = {}
 
-    for name, score in results:
+    for name, score, distance in results:
         state.matching_materials.append(name)
         state.scores[name] = score
 
@@ -308,21 +376,69 @@ def match_label(score):
         return "No Match"
 
 
-def status_text(passed):
+def status_text(passed, actual, target):
     """
     Create a readable result for an individual property check.
 
+    Includes how far the material is from the target.
+
     Args:
         passed (bool): Whether the material passed the check.
+        actual (float): The material's value.
+        target (float): The user's desired value.
 
     Returns:
-        str: PASS if the property matches, otherwise
-             OUTSIDE RANGE.
+        str: PASS or OUTSIDE RANGE, plus the percent difference.
     """
-    if passed:
-        return "PASS"
+    percent = percent_off(actual, target)
+
+    if percent > 0:
+        direction = "above"
     else:
-        return "OUTSIDE RANGE"
+        direction = "below"
+
+    label = "OUTSIDE RANGE"
+    if passed:
+        label = "PASS"
+
+    return f"{label} ({abs(percent):.0f}% {direction} your target)"
+
+
+def parse_number(text):
+    """
+    Convert text from a text box into a float.
+
+    Args:
+        text (str): The text the user typed.
+
+    Returns:
+        float: The number, or None if it is blank or not a number.
+    """
+    try:
+        return float(text.strip())
+    except ValueError:
+        return None
+
+
+def error_page(state, title, message):
+    """
+    Build a simple error page with a button back to the search.
+
+    Args:
+        state (State): The current application state.
+        title (str): The error heading.
+        message (str): An explanation of how to fix the problem.
+
+    Returns:
+        Page: The error page.
+    """
+    return Page(state, [
+        Header(title),
+        message,
+        "\n",
+        Button("Try Again", "search_page"),
+        Button("Home", "index")
+    ])
 
 
 # =====================================
@@ -362,6 +478,10 @@ def index(state: State) -> Page:
         f"Materials available: {len(materials)}",
         "\n",
 
+        "New here? Start with Find Materials. "
+        "Compare Materials lets you view any two side by side.",
+        "\n",
+
         Button("Find Materials", "search_page"),
         Button("Compare Materials", "compare_page"),
         Button("About the Website", "about_page")
@@ -378,7 +498,8 @@ def search_page(state: State) -> Page:
     Display the material search form.
 
     Allows users to enter their desired density,
-    heat resistance, and cost per pound.
+    heat resistance, and cost per pound, with example
+    values to show the expected units.
 
     The form uses values already stored in State.
 
@@ -395,10 +516,12 @@ def search_page(state: State) -> Page:
         "\n",
 
         "Desired Density (g/cm3):",
+        "Example: water is 1.0, aluminum is 2.7, steel is 7.8",
         TextBox("density", state.density, "number"),
         "\n",
 
         "Desired Heat Resistance (C):",
+        "Example: PLA plastic is about 55, aluminum about 175",
         TextBox(
             "heat_resistance",
             state.heat_resistance,
@@ -407,6 +530,7 @@ def search_page(state: State) -> Page:
         "\n",
 
         "Desired Cost per Pound ($/lb):",
+        "Example: 1.5 is cheap, 20 or more is expensive",
         TextBox(
             "cost_per_pound",
             state.cost_per_pound,
@@ -414,9 +538,9 @@ def search_page(state: State) -> Page:
         ),
         "\n",
 
-        "Materials will be compared using:",
+        "A material earns a point for each property within:",
         "Density: +/- 20%\n",
-        "Heat Resistance: +/- 20 C\n",
+        "Heat Resistance: +/- 20% (at least 20 C)\n",
         "Cost: +/- 20%\n",
 
         "\n",
@@ -432,47 +556,67 @@ def search_page(state: State) -> Page:
 @route
 def run_search(
     state: State,
-    density: float,
-    heat_resistance: float,
-    cost_per_pound: float
+    density: str,
+    heat_resistance: str,
+    cost_per_pound: str
 ) -> Page:
     """
     Process the user's material search inputs.
 
-    Validates the density and cost values, updates the
-    user's State, clears previous material selections,
-    and calculates new material matches.
+    Converts the typed text to numbers, shows an error page
+    for blank, non-numeric, zero, or negative values, updates
+    the user's State, clears previous selections, and
+    calculates new material matches.
 
     Args:
         state (State): The current application state.
-        density (float): User's desired density in g/cm3.
-        heat_resistance (float): Desired temperature in Celsius.
-        cost_per_pound (float): Desired cost in dollars per pound.
+        density (str): User's desired density in g/cm3.
+        heat_resistance (str): Desired temperature in Celsius.
+        cost_per_pound (str): Desired cost in dollars per pound.
 
     Returns:
         Page: The results page if inputs are valid,
               or an error page if an input is invalid.
     """
-    if density <= 0:
-        return Page(state, [
-            Header("Invalid Density"),
-            "Density must be greater than zero.",
-            Button("Try Again", "search_page")
-        ])
+    density_value = parse_number(density)
+    heat_value = parse_number(heat_resistance)
+    cost_value = parse_number(cost_per_pound)
 
-    if cost_per_pound < 0:
-        return Page(state, [
-            Header("Invalid Cost"),
-            "Cost cannot be negative.",
-            Button("Try Again", "search_page")
-        ])
+    if density_value is None or heat_value is None or cost_value is None:
+        return error_page(
+            state,
+            "Missing or Invalid Input",
+            "Please enter a number in all three boxes."
+        )
 
-    state.density = density
-    state.heat_resistance = heat_resistance
-    state.cost_per_pound = cost_per_pound
+    if density_value <= 0:
+        return error_page(
+            state,
+            "Invalid Density",
+            "Density must be greater than zero."
+        )
+
+    if heat_value <= 0:
+        return error_page(
+            state,
+            "Invalid Heat Resistance",
+            "Heat resistance must be greater than zero."
+        )
+
+    if cost_value <= 0:
+        return error_page(
+            state,
+            "Invalid Cost",
+            "Cost must be greater than zero."
+        )
+
+    state.density = density_value
+    state.heat_resistance = heat_value
+    state.cost_per_pound = cost_value
 
     state.selected_material_1 = ""
     state.selected_material_2 = ""
+    state.show_all = False
 
     find_matches(state)
 
@@ -486,19 +630,18 @@ def run_search(
 @route
 def results_page(state: State) -> Page:
     """
-    Display all materials ranked by their matching scores.
+    Display materials ranked by their matching scores.
 
-    Shows how many materials received excellent or good
-    scores and lists each material's properties.
-
-    Users can select a material for additional details
-    or navigate to the comparison page.
+    Shows the user's search targets, how many materials
+    received excellent or good scores, and the top results.
+    Users can expand to see every material. Clicking a
+    material's name opens its details page.
 
     Args:
         state (State): Contains the ranked results and scores.
 
     Returns:
-        Page: A page displaying all ranked material results.
+        Page: A page displaying ranked material results.
     """
     if not state.matching_materials:
         find_matches(state)
@@ -512,10 +655,17 @@ def results_page(state: State) -> Page:
         elif score == 2:
             good += 1
 
+    if state.show_all:
+        shown = state.matching_materials
+    else:
+        shown = state.matching_materials[:TOP_N]
+
     content = [
         Header("Material Search Results"),
 
-        f"Materials searched: {len(materials)}",
+        f"Your targets: {state.density:g} g/cm3, "
+        f"{state.heat_resistance:g} C, "
+        f"${state.cost_per_pound:g}/lb",
         "\n",
 
         f"Excellent matches (3/3): {excellent}",
@@ -524,15 +674,23 @@ def results_page(state: State) -> Page:
         f"Good matches (2/3): {good}",
         "\n",
 
-        "Materials are ranked by their match score.",
+        "Score = number of properties within range "
+        "(3 is best). Ties are ranked by overall closeness.",
+        "\n",
+
+        f"Showing {len(shown)} of {len(materials)} materials. "
+        "Click a material's name for details.",
         "\n"
     ]
 
-    for name in state.matching_materials:
+    for name in shown:
         material = materials[name]
         score = state.scores[name]
 
-        content.append(Header(name, 3))
+        content.append(
+            Button(name, "choose_material", [Argument("name", name)])
+        )
+        content.append("\n")
 
         content.append(
             f"Match Score: {score}/3 - {match_label(score)}"
@@ -555,17 +713,13 @@ def results_page(state: State) -> Page:
         )
         content.append("\n")
 
-        content.append(
-            Button(
-                "View Details",
-                "choose_material",
-                [Argument("name", name)]
-            )
-        )
-
-        content.append("\n")
+    if state.show_all:
+        content.append(Button("Show Top 10 Only", "show_top_results"))
+    else:
+        content.append(Button("Show All Materials", "show_all_results"))
 
     content.extend([
+        "\n",
         Button("Compare Materials", "compare_page"),
         Button("Edit Search", "search_page"),
         Button("Start Over", "reset_page"),
@@ -573,6 +727,36 @@ def results_page(state: State) -> Page:
     ])
 
     return Page(state, content)
+
+
+@route
+def show_all_results(state: State) -> Page:
+    """
+    Switch the results page to show every material.
+
+    Args:
+        state (State): The current application state.
+
+    Returns:
+        Page: The results page showing all materials.
+    """
+    state.show_all = True
+    return results_page(state)
+
+
+@route
+def show_top_results(state: State) -> Page:
+    """
+    Switch the results page back to the top results only.
+
+    Args:
+        state (State): The current application state.
+
+    Returns:
+        Page: The results page showing the top materials.
+    """
+    state.show_all = False
+    return results_page(state)
 
 
 # =====================================
@@ -605,7 +789,8 @@ def material_page(state: State) -> Page:
     Display detailed information about a selected material.
 
     Shows the material's density, heat resistance, cost,
-    individual property checks, and overall match score.
+    individual property checks (with how far each is from
+    the user's target), and overall match score.
 
     If no valid material is selected, the user is sent
     back to the results page.
@@ -646,13 +831,16 @@ def material_page(state: State) -> Page:
 
         Header("Requirement Checks", 2),
 
-        f"Density: {status_text(density_ok)}",
+        f"Density: "
+        f"{status_text(density_ok, material['density'], state.density)}",
         "\n",
 
-        f"Heat Resistance: {status_text(heat_ok)}",
+        f"Heat Resistance: "
+        f"{status_text(heat_ok, material['heat_resistance'], state.heat_resistance)}",
         "\n",
 
-        f"Cost: {status_text(cost_ok)}",
+        f"Cost: "
+        f"{status_text(cost_ok, material['cost_per_pound'], state.cost_per_pound)}",
         "\n",
 
         Header(f"Final Score: {score}/3", 2),
@@ -677,6 +865,8 @@ def compare_page(state: State) -> Page:
 
     Retrieves and alphabetically sorts all material names.
     Previously selected materials are used when available.
+    Otherwise the top two search results are used, or the
+    first two materials if no search has been run.
 
     Args:
         state (State): Stores the selected comparison materials.
@@ -694,14 +884,21 @@ def compare_page(state: State) -> Page:
             Button("Home", "index")
         ])
 
+    if state.matching_materials:
+        defaults = state.matching_materials
+    else:
+        defaults = names
+
     first = state.selected_material_1
     second = state.selected_material_2
 
     if first not in materials:
-        first = names[0]
+        first = defaults[0]
 
-    if second not in materials:
-        second = names[-1]
+    if second not in materials or second == first:
+        second = defaults[1]
+        if second == first:
+            second = defaults[0]
 
     return Page(state, [
         Header("Compare Two Materials"),
@@ -726,6 +923,33 @@ def compare_page(state: State) -> Page:
 # =====================================
 # COMPARISON RESULTS
 # =====================================
+
+def pick_winner(first, second, a_value, b_value, lower_is_better):
+    """
+    Decide which of two materials wins on one property.
+
+    Args:
+        first (str): Name of the first material.
+        second (str): Name of the second material.
+        a_value (float): The first material's value.
+        b_value (float): The second material's value.
+        lower_is_better (bool): True if a smaller value wins.
+
+    Returns:
+        str: The winning material's name, or 'Tie'.
+    """
+    if a_value == b_value:
+        return "Tie"
+
+    a_wins = a_value < b_value
+    if not lower_is_better:
+        a_wins = a_value > b_value
+
+    if a_wins:
+        return first
+
+    return second
+
 
 @route
 def show_comparison(
@@ -795,19 +1019,20 @@ def show_comparison(
         Header("Comparison Summary", 2),
 
         f"Lower Density: "
-        f"{first if a['density'] < b['density'] else second if b['density'] < a['density'] else 'Tie'}",
+        f"{pick_winner(first, second, a['density'], b['density'], True)}",
         "\n",
 
         f"Higher Heat Resistance: "
-        f"{first if a['heat_resistance'] > b['heat_resistance'] else second if b['heat_resistance'] > a['heat_resistance'] else 'Tie'}",
+        f"{pick_winner(first, second, a['heat_resistance'], b['heat_resistance'], False)}",
         "\n",
 
         f"Lower Cost: "
-        f"{first if a['cost_per_pound'] < b['cost_per_pound'] else second if b['cost_per_pound'] < a['cost_per_pound'] else 'Tie'}",
+        f"{pick_winner(first, second, a['cost_per_pound'], b['cost_per_pound'], True)}",
         "\n",
 
         Button("Compare Again", "compare_page"),
-        Button("Back to Results", "results_page")
+        Button("Back to Results", "results_page"),
+        Button("Home", "index")
     ])
 
 
@@ -846,8 +1071,8 @@ def about_page(state: State) -> Page:
         "of the user's desired value.",
         "\n",
 
-        "Heat resistance must be within 20 C "
-        "of the user's desired value.",
+        "Heat resistance must be within 20% "
+        "of the user's desired value (at least 20 C).",
         "\n",
 
         "Cost must be within 20% "
@@ -866,12 +1091,17 @@ def about_page(state: State) -> Page:
         "0/3 = No Match",
         "\n",
 
+        "Materials with the same score are ranked by how "
+        "close they are to your targets overall.",
+        "\n",
+
         "These scores represent similarity to "
         "desired properties, not engineering safety.",
         "\n",
 
         "Property values are approximate reference "
         "values and should be verified for real designs.",
+        "\n",
 
         Button("Home", "index")
     ])
@@ -913,3 +1143,4 @@ def reset_page(state: State) -> Page:
 # =====================================
 
 start_server(State())
+
